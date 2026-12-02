@@ -181,16 +181,25 @@ export async function captureProcess(
   child.stdout?.on("data", (chunk: string) => (stdout = (stdout + chunk).slice(-1_000_000)));
   child.stderr?.on("data", (chunk: string) => (stderr = (stderr + chunk).slice(-65_536)));
 
-  const abort = () => killProcessTree(child);
-  signal?.addEventListener("abort", abort, { once: true });
-  const timer = setTimeout(abort, timeoutMs);
+  // `exit` can fire before the pipes drain, so wait for `close`; but a
+  // descendant can hold the pipes open, so abort and timeout settle on their own.
+  let stop!: (error: Error) => void;
+  const stopped = new Promise<never>((_, reject) => (stop = reject));
+  const abort = (error: Error) => {
+    killProcessTree(child);
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+    stop(error);
+  };
+  const onAbort = () => abort(signal!.reason);
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => abort(new Error(`Claude Code timed out after ${timeoutMs} ms`)), timeoutMs);
   try {
-    const code = await childExit(child);
-    signal?.throwIfAborted();
+    const code = await Promise.race([childExit(child, "close"), stopped]);
     return { code, stdout, stderr };
   } finally {
     clearTimeout(timer);
-    signal?.removeEventListener("abort", abort);
+    signal?.removeEventListener("abort", onAbort);
   }
 }
 
@@ -479,10 +488,10 @@ export function spawnCommand(
   return spawn(command, args, options);
 }
 
-function childExit(child: ChildProcess): Promise<number> {
+function childExit(child: ChildProcess, event: "exit" | "close" = "exit"): Promise<number> {
   return new Promise((resolve, reject) => {
     child.once("error", reject);
-    child.once("exit", (code, signal) => {
+    child.once(event, (code: number | null, signal: NodeJS.Signals | null) => {
       if (code !== null) resolve(code);
       else reject(new Error(`Claude Code exited from signal ${signal ?? "unknown"}`));
     });

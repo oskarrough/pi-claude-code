@@ -1,14 +1,19 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { EventEmitter } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
+import { PassThrough } from "node:stream";
 import * as http from "node:http";
 import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { mock } from "node:test";
 import { isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
 import {
   cachedClaudeProcessCount,
   closeClaudeProcesses,
   discoverClaudeModels,
+  captureProcess,
   getClaudeStatus,
   rewriteInitialRequest,
   runClaudeRequest,
@@ -815,4 +820,44 @@ test("replays an image sent without words, whose empty text block Claude Code dr
     rewritten.messages[0].content.map((block: Block) => block.type),
     ["image"],
   );
+});
+
+test("reads auth status output that arrives after the child's exit event", async (t) => {
+  const status = { loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", subscriptionType: "max" };
+  // A real child can report `exit` while its stdout pipe still holds unread
+  // bytes; `close` only comes once every pipe has drained.
+  mock.method(childProcess, "spawn", () => {
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      exitCode: null as number | null,
+      pid: undefined,
+    });
+    setImmediate(() => {
+      child.exitCode = 0;
+      child.emit("exit", 0, null);
+      setImmediate(() => {
+        child.stdout.end(JSON.stringify(status));
+        child.stderr.end();
+        setImmediate(() => child.emit("close", 0, null));
+      });
+    });
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  const result = await getClaudeStatus({ PATH: process.env.PATH, PI_CLAUDE_CODE_COMMAND: process.execPath });
+  assert.equal(result.diagnostic, undefined, result.detail);
+  assert.equal(result.loggedIn, true);
+  assert.equal(result.subscription, true);
+});
+
+test("times out a capture even when a descendant keeps its pipes open", { skip: process.platform === "win32" }, async () => {
+  const started = Date.now();
+  await assert.rejects(captureProcess("/bin/sh", ["-c", 'sleep 1 & printf "ok"'], { PATH: "/usr/bin:/bin" }, undefined, 60));
+  assert.ok(Date.now() - started < 500, `took ${Date.now() - started} ms`);
 });
