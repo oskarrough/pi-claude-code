@@ -863,6 +863,143 @@ test("times out a capture even when a descendant keeps its pipes open", { skip: 
   assert.ok(Date.now() - started < 500, `took ${Date.now() - started} ms`);
 });
 
+test("settles stalled and completed Claude Code turns", { skip: process.platform === "win32" }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-claude-code-stall-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const executable = join(root, "fake-claude.mjs");
+  await writeFile(executable, `#!/usr/bin/env node
+import { closeSync, existsSync, writeFileSync, writeSync } from "node:fs";
+const gate = process.env.TEST_AUTH_GATE;
+const send = (event) => writeSync(1, JSON.stringify(event) + "\\n");
+const messageStop = () => send({ type: "stream_event", event: { type: "message_stop" } });
+if (process.argv.includes("auth")) {
+  if (gate && process.env.STALL === "auth") {
+    writeFileSync(gate, "");
+    setTimeout(() => process.exit(17), 2_000);
+  } else console.log(JSON.stringify({ loggedIn: true, subscriptionType: "test" }));
+} else {
+  // Stay alive so the parent cannot use process exit to unblock the turn.
+  setTimeout(() => process.exit(17), 2_000);
+  if (process.env.STALL === "stdout") {
+    process.stdin.once("data", () => {
+      writeSync(2, "fixture stopped producing output");
+      messageStop();
+      closeSync(1);
+    });
+  } else if (process.env.STALL === "exit" || process.env.STALL === "tool") {
+    process.stdin.once("data", () => {
+      const finish = () => {
+        if (process.env.STALL === "exit") {
+          writeSync(2, "fixture failed");
+          process.exit(17);
+        }
+        const usage = { input_tokens: 3, output_tokens: 1 };
+        const content = [{ type: "tool_use", id: "fake", name: "mcp__pi__echo", input: {} }];
+        send({ type: "assistant", message: { role: "assistant", content, stop_reason: "tool_use", usage } });
+        send({ type: "result", subtype: "error_max_turns", is_error: true, usage });
+      };
+      if (!gate) return finish();
+      // Signal the parent to start the other auth check, then wait for it to
+      // take the manager lock before the first turn finishes.
+      messageStop();
+      const wait = setInterval(() => {
+        if (!existsSync(gate)) return;
+        clearInterval(wait);
+        finish();
+      }, 10);
+    });
+  }
+}
+`, { mode: 0o755 });
+  const request = (stall: string, gate?: string) => ({
+    model: "sonnet",
+    frames: [userFrame(stall === "stdin" ? "x".repeat(4 * 1024 * 1024) : "hello")],
+    systemPrompt: "",
+    manifest: [],
+    extraBody: {},
+    env: {
+      PI_CLAUDE_CODE_COMMAND: executable,
+      STALL: stall,
+      TEST_AUTH_GATE: gate,
+      ...(stall === "auth" ? { PI_CLAUDE_CODE_CONFIG_DIR: gate } : {}),
+    },
+    timeoutMs: 500,
+  });
+
+  await t.test("times out a blocked stdin write", async () => {
+    const started = Date.now();
+    await assert.rejects(runClaudeRequest(request("stdin")), /timed out after 500 ms.*did not read its input/);
+    assert.ok(Date.now() - started < 1_500, "waited for the fixture to exit");
+  });
+
+  await t.test("times out with a diagnostic when stdout closes but the child stays alive", async () => {
+    const started = Date.now();
+    await assert.rejects(
+      runClaudeRequest(request("stdout")),
+      /timed out after 500 ms.*closed stdout.*fixture stopped producing output/,
+    );
+    assert.ok(Date.now() - started < 1_500, "waited for the fixture to exit");
+  });
+
+  await t.test("preserves the caller's abort reason after stdout closes", async () => {
+    const started = Date.now();
+    const controller = new AbortController();
+    const reason = new Error("caller stopped this turn");
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await assert.rejects(
+        runClaudeRequest({
+          ...request("stdout"),
+          signal: controller.signal,
+          timeoutMs: 5_000,
+          onEvent: () => { timer = setTimeout(() => controller.abort(reason), 50); },
+        }),
+        (error) => error === reason,
+      );
+      assert.ok(Date.now() - started < 1_500, "waited for the fixture to exit");
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  await t.test("keeps the exit status and stderr when the child exits on its own", async () => {
+    await assert.rejects(runClaudeRequest(request("exit")), /before completing its response \(exit 17: fixture failed\)/);
+  });
+
+  for (const stall of ["exit", "tool"]) {
+    await t.test(`keeps a completed ${stall} result while another session is starting`, async () => {
+      const gate = join(root, `auth-${stall}`);
+      const controller = new AbortController();
+      const reason = new Error("stop the other session's auth check");
+      let authCheck: Promise<void> | undefined;
+      try {
+        const turn = runClaudeRequest({
+          ...request(stall, gate),
+          sessionId: `completed-${stall}`,
+          timeoutMs: 800,
+          onEvent: () => {
+            authCheck ??= assert.rejects(
+              runClaudeRequest({
+                ...request("auth", gate),
+                sessionId: `starting-${stall}`,
+                timeoutMs: 5_000,
+                signal: controller.signal,
+              }),
+              (error) => error === reason,
+            );
+          },
+        });
+        if (stall === "exit") await assert.rejects(turn, /exit 17: fixture failed/);
+        else assert.equal((await turn).message.stop_reason, "tool_use");
+      } finally {
+        controller.abort(reason);
+        await authCheck;
+        await closeClaudeProcesses();
+      }
+    });
+  }
+});
+
 /** A child whose stdin reports every write as busy and drains on the next tick. */
 function busyChild(): { child: childProcess.ChildProcess; stdin: Writable } {
   const stdin = new Writable({

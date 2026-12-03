@@ -53,6 +53,7 @@ export interface RunClaudeInput {
   manifest: ToolManifestEntry[];
   extraBody: Record<string, unknown>;
   signal?: AbortSignal;
+  /** Time budget for the whole turn, including worker setup and any warm-worker replay. */
   timeoutMs?: number;
   env?: Record<string, string | undefined>;
   upstreamUrl?: string;
@@ -537,34 +538,26 @@ class AsyncQueue<T> {
     for (const waiter of this.waiters.splice(0)) waiter({ value: undefined, done: true });
   }
 
-  async next(signal: AbortSignal | undefined, timeoutMs: number): Promise<T | undefined> {
+  async next(signal: AbortSignal): Promise<T | undefined> {
+    signal.throwIfAborted();
     if (this.values.length) return this.values.shift();
     if (this.ended) {
       if (this.failure) throw this.failure;
       return undefined;
     }
-    signal?.throwIfAborted();
 
     return new Promise<T | undefined>((resolve, reject) => {
-      let settled = false;
-      const finish = (fn: () => void) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-        const index = this.waiters.indexOf(waiter);
-        if (index >= 0) this.waiters.splice(index, 1);
-        fn();
+      const waiter = (item: IteratorResult<T>) => {
+        signal.removeEventListener("abort", onAbort);
+        if (item.done && this.failure) reject(this.failure);
+        else resolve(item.done ? undefined : item.value);
       };
-      const waiter = (item: IteratorResult<T>) =>
-        finish(() => {
-          if (item.done && this.failure) reject(this.failure);
-          else resolve(item.done ? undefined : item.value);
-        });
-      const onAbort = () => finish(() => reject(signal?.reason ?? new Error("Claude Code request aborted")));
-      const timer = setTimeout(() => finish(() => reject(new Error("Claude Code stream timed out"))), timeoutMs);
+      const onAbort = () => {
+        this.waiters.splice(this.waiters.indexOf(waiter), 1);
+        reject(signal.reason);
+      };
       this.waiters.push(waiter);
-      signal?.addEventListener("abort", onAbort, { once: true });
+      signal.addEventListener("abort", onAbort, { once: true });
     });
   }
 }
@@ -977,6 +970,8 @@ class ClaudeProcess {
   private closed = false;
   private delivered = false;
   private stderr = "";
+  private writingFrame = false;
+  private awaitingExit?: string;
 
   private constructor(
     readonly fingerprint: string,
@@ -984,9 +979,9 @@ class ClaudeProcess {
     private readonly child: ChildProcess,
     private readonly relay: TurnRelay,
     private readonly queue: AsyncQueue<NativeOutputEvent>,
+    private readonly reader: ReturnType<typeof createInterface>,
     private readonly readTask: Promise<void>,
     private readonly exitOutcome: Promise<{ code?: number; error?: Error }>,
-    private readonly timeoutMs: number,
   ) {
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string) => (this.stderr = (this.stderr + chunk).slice(-65_536)));
@@ -995,6 +990,7 @@ class ClaudeProcess {
   static async create(input: RunClaudeInput, plan: ClaudeLaunchPlan): Promise<ClaudeProcess> {
     input.signal?.throwIfAborted();
     const command = await readyClaudeCommand({ ...process.env, ...input.env }, input.signal);
+    input.signal?.throwIfAborted();
 
     const root = await mkdtemp(join(tmpdir(), "pi-claude-code-"));
     const toolsPath = join(root, "tools.json");
@@ -1050,6 +1046,7 @@ class ClaudeProcess {
         JSON.stringify(mcp),
       ];
 
+      input.signal?.throwIfAborted();
       child = spawnCommand(command, args, {
         // Claude Code tells the model its process cwd. Keep transport files
         // private while exposing Pi's real working directory to the model.
@@ -1083,7 +1080,7 @@ class ClaudeProcess {
         (code) => ({ code }),
         (error: unknown) => ({ error: error instanceof Error ? error : new Error(String(error)) }),
       );
-      return new ClaudeProcess(plan.fingerprint, root, child, relay, queue, readTask, exitOutcome, plan.timeoutMs);
+      return new ClaudeProcess(plan.fingerprint, root, child, relay, queue, reader, readTask, exitOutcome);
     } catch (error) {
       relay?.abort();
       if (child && child.exitCode === null) killProcessTree(child);
@@ -1141,9 +1138,10 @@ class ClaudeProcess {
     return this.delivered || this.relay.used;
   }
 
-  async run(input: RunClaudeInput, continuation: boolean): Promise<RunClaudeOutput> {
+  async run(input: RunClaudeInput & { signal: AbortSignal }, continuation: boolean): Promise<RunClaudeOutput> {
+    const { signal } = input;
+    signal.throwIfAborted();
     if (!this.isAlive()) throw new Error("Claude Code process is no longer available");
-    input.signal?.throwIfAborted();
 
     let sawMessageStop = false;
     this.delivered = false;
@@ -1158,11 +1156,8 @@ class ClaudeProcess {
       input.betas,
     );
 
-    const abort = () => {
-      this.relay.abort();
-      this.closeNow();
-    };
-    input.signal?.addEventListener("abort", abort, { once: true });
+    const abort = () => this.closeNow();
+    signal.addEventListener("abort", abort, { once: true });
     const assistants: NativeMessage[] = [];
     let result: NativeResult | undefined;
     let nativeError: string | undefined;
@@ -1172,11 +1167,14 @@ class ClaudeProcess {
     try {
       const frames = continuation ? input.frames.slice(-1) : input.frames;
       for (const frame of frames) {
-        const uuid = await writeFrame(this.child, frame, input.signal);
+        signal.throwIfAborted();
+        this.writingFrame = true;
+        const uuid = await writeFrame(this.child, frame, signal);
+        this.writingFrame = false;
         if (frame.shouldQuery === false) {
           for (;;) {
-            const event = await this.queue.next(input.signal, this.timeoutMs);
-            if (!event) throw await this.exitError("Claude Code exited before acknowledging history replay");
+            const event = await this.queue.next(signal);
+            if (!event) throw await this.exitError("acknowledging history replay");
             if (event.type === "result") {
               if (event.num_turns !== 0 || event.is_error) {
                 throw new Error("Claude Code rejected zero-turn history replay");
@@ -1190,8 +1188,8 @@ class ClaudeProcess {
       }
 
       for (;;) {
-        const event = await this.queue.next(input.signal, this.timeoutMs);
-        if (!event) throw await this.exitError("Claude Code exited before completing its response");
+        const event = await this.queue.next(signal);
+        if (!event) throw await this.exitError("completing its response");
         if (event.type === "assistant") {
           const error = nativeErrorText(event);
           if (error !== undefined) nativeError = error;
@@ -1208,7 +1206,7 @@ class ClaudeProcess {
         }
       }
       await this.relay.settled();
-      input.signal?.throwIfAborted();
+      signal.throwIfAborted();
 
       let message: NativeMessage | undefined;
       if (this.relay.used) {
@@ -1282,7 +1280,8 @@ class ClaudeProcess {
         rateLimit,
       };
     } finally {
-      input.signal?.removeEventListener("abort", abort);
+      this.writingFrame = false;
+      signal.removeEventListener("abort", abort);
       this.relay.finishTurn();
     }
   }
@@ -1299,13 +1298,27 @@ class ClaudeProcess {
     this.clearExpiryTimer();
     this.relay.abort();
     if (this.child.exitCode === null) killProcessTree(this.child);
+    // Descendants can hold the pipes open after the worker itself exits.
+    this.reader.close();
+    this.child.stdin?.destroy();
+    this.child.stdout?.destroy();
+    this.child.stderr?.destroy();
   }
 
-  private async exitError(fallback: string): Promise<Error> {
+  get timeoutDetail(): string | undefined {
+    if (this.writingFrame) return "Claude Code did not read its input";
+    if (!this.awaitingExit) return undefined;
+    const detail = this.stderr.trim().slice(-500);
+    return `Claude Code closed stdout before ${this.awaitingExit}${detail ? `: ${detail}` : ""}`;
+  }
+
+  private async exitError(stage: string): Promise<Error> {
+    this.awaitingExit = stage;
     const outcome = await this.exitOutcome;
+    this.awaitingExit = undefined;
     if (outcome.error) return outcome.error;
     const detail = this.stderr.trim().slice(-500);
-    return new Error(`${fallback} (exit ${outcome.code ?? "unknown"}${detail ? `: ${detail}` : ""})`);
+    return new Error(`Claude Code exited before ${stage} (exit ${outcome.code ?? "unknown"}${detail ? `: ${detail}` : ""})`);
   }
 }
 
@@ -1341,18 +1354,17 @@ async function expireProcess(sessionId: string, worker: ClaudeProcess): Promise<
 }
 
 /** Drop a worker from the warm cache (if it is still there) and close it. */
-async function discardProcess(acquired: AcquiredProcess): Promise<void> {
+function discardProcess(acquired: AcquiredProcess): Promise<void> {
   const { sessionId, worker } = acquired;
-  if (sessionId && processCache.get(sessionId) === worker) {
-    await withManagerLock(() => {
-      if (processCache.get(sessionId) === worker) processCache.delete(sessionId);
-    });
-  }
-  await worker.close();
+  if (sessionId && processCache.get(sessionId) === worker) processCache.delete(sessionId);
+  return worker.close().catch((error: unknown) => {
+    process.emitWarning(`Claude Code worker cleanup failed: ${String(error)}`);
+  });
 }
 
 async function acquireProcess(input: RunClaudeInput, plan: ClaudeLaunchPlan): Promise<AcquiredProcess> {
   return withManagerLock(async () => {
+    input.signal?.throwIfAborted();
     const sessionId = input.sessionId;
     const cached = sessionId ? processCache.get(sessionId) : undefined;
     if (cached && !cached.busy) {
@@ -1419,31 +1431,53 @@ registerSessionResourceCleanup((sessionId) => {
 export async function runClaudeRequest(input: RunClaudeInput): Promise<RunClaudeOutput> {
   input.signal?.throwIfAborted();
   const plan = launchPlan(input);
-  const acquired = await acquireProcess(input, plan);
+  const deadline = new AbortController();
+  const signal = input.signal ? AbortSignal.any([input.signal, deadline.signal]) : deadline.signal;
+  const turn = { ...input, signal };
+  let worker: ClaudeProcess | undefined;
+  const run = async (mayReplay: boolean): Promise<RunClaudeOutput> => {
+    const acquired = await acquireProcess(turn, plan);
+    const current = acquired.worker;
+    worker = current;
+    try {
+      const output = await current.run(turn, acquired.continuation);
+      signal.throwIfAborted();
+      const stable = current.commit(turn, output.message);
+      if (stable && acquired.retained && acquired.sessionId && processCache.get(acquired.sessionId) === current) {
+        current.busy = false;
+        current.armExpiryTimer(() => {
+          void expireProcess(acquired.sessionId!, current);
+        });
+      } else {
+        void discardProcess(acquired);
+      }
+      return output;
+    } catch (error) {
+      const cleanup = discardProcess(acquired);
+      // Only a replay needs to wait for cleanup, not a result we can already report.
+      // A stale warm worker is safe to replay if nothing was shown or charged.
+      if (mayReplay && acquired.continuation && !current.startedOutput && !signal.aborted) {
+        await cleanup;
+        return run(false);
+      }
+      throw error;
+    }
+  };
+
+  // Cancellation settles the turn independently of process exit and cleanup.
+  let stop!: () => void;
+  const stopped = new Promise<never>((_, reject) => {
+    stop = () => reject(signal.reason);
+  });
+  signal.addEventListener("abort", stop, { once: true });
+  const timer = setTimeout(() => {
+    const detail = worker?.timeoutDetail;
+    deadline.abort(new Error(`Claude Code timed out after ${plan.timeoutMs} ms${detail ? `: ${detail}` : ""}`));
+  }, plan.timeoutMs);
   try {
-    const output = await acquired.worker.run(input, acquired.continuation);
-    const stable = acquired.worker.commit(input, output.message);
-    if (
-      stable &&
-      acquired.retained &&
-      acquired.sessionId &&
-      processCache.get(acquired.sessionId) === acquired.worker
-    ) {
-      acquired.worker.busy = false;
-      acquired.worker.armExpiryTimer(() => {
-        void expireProcess(acquired.sessionId!, acquired.worker);
-      });
-    } else {
-      await discardProcess(acquired);
-    }
-    return output;
-  } catch (error) {
-    await discardProcess(acquired);
-    // A warm process can hold stale hidden state. If it failed before streaming
-    // or reaching the API, nothing was shown or charged, so replay once on a fresh process.
-    if (acquired.continuation && !acquired.worker.startedOutput && !input.signal?.aborted) {
-      return runClaudeRequest(input);
-    }
-    throw error;
+    return await Promise.race([run(true), stopped]);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", stop);
   }
 }
