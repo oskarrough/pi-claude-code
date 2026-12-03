@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { EventEmitter } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import * as http from "node:http";
 import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -17,6 +17,7 @@ import {
   getClaudeStatus,
   rewriteInitialRequest,
   runClaudeRequest,
+  writeFrame,
 } from "../src/claude-cli.ts";
 import type { NativeFrame } from "../src/native-types.ts";
 import { createClaudeCodeProvider } from "../src/provider.ts";
@@ -860,4 +861,51 @@ test("times out a capture even when a descendant keeps its pipes open", { skip: 
   const started = Date.now();
   await assert.rejects(captureProcess("/bin/sh", ["-c", 'sleep 1 & printf "ok"'], { PATH: "/usr/bin:/bin" }, undefined, 60));
   assert.ok(Date.now() - started < 500, `took ${Date.now() - started} ms`);
+});
+
+/** A child whose stdin reports every write as busy and drains on the next tick. */
+function busyChild(): { child: childProcess.ChildProcess; stdin: Writable } {
+  const stdin = new Writable({
+    highWaterMark: 1,
+    write(_chunk, _encoding, callback) {
+      setImmediate(callback);
+    },
+  });
+  return { child: { stdin } as unknown as childProcess.ChildProcess, stdin };
+}
+
+const frame: NativeFrame = { type: "user", message: { role: "user", content: [text("hi")] } };
+
+test("leaves no stdin listeners behind after many busy writes", async () => {
+  const { child, stdin } = busyChild();
+  const before = { drain: stdin.listenerCount("drain"), error: stdin.listenerCount("error") };
+  for (let i = 0; i < 50; i++) await writeFrame(child, frame);
+  assert.deepEqual({ drain: stdin.listenerCount("drain"), error: stdin.listenerCount("error") }, before);
+});
+
+test("fails a write the child rejects, stops waiting on close or abort, and leaves no listeners", async () => {
+  const stdinOf = (write: Writable["_write"]) => {
+    const stdin = new Writable({ highWaterMark: 1, write });
+    stdin.on("error", () => {});
+    return { child: { stdin } as unknown as childProcess.ChildProcess, stdin };
+  };
+  const stalled = () => stdinOf(() => {});
+  const counts = (stdin: Writable) => [stdin.listenerCount("drain"), stdin.listenerCount("error") - 1, stdin.listenerCount("close")];
+
+  const failing = stdinOf((_chunk, _encoding, callback) => setImmediate(() => callback(new Error("EPIPE"))));
+  await assert.rejects(writeFrame(failing.child, frame), /EPIPE/);
+  assert.deepEqual(counts(failing.stdin), [0, 0, 0]);
+
+  const closing = stalled();
+  const closed = writeFrame(closing.child, frame);
+  closing.stdin.emit("close");
+  await assert.rejects(closed, /stdin closed/);
+  assert.deepEqual(counts(closing.stdin), [0, 0, 0]);
+
+  const aborting = stalled();
+  const controller = new AbortController();
+  const aborted = writeFrame(aborting.child, frame, controller.signal);
+  controller.abort(new Error("stopped"));
+  await assert.rejects(aborted, /stopped/);
+  assert.deepEqual(counts(aborting.stdin), [0, 0, 0]);
 });

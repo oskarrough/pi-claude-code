@@ -619,15 +619,27 @@ function processEnvironment(
 }
 
 /** Writes a frame stamped with a fresh uuid, which Claude Code echoes back on that frame's result. */
-async function writeFrame(child: ChildProcess, frame: NativeFrame): Promise<string> {
-  if (!child.stdin?.writable) throw new Error("Claude Code stdin closed during history replay");
+export async function writeFrame(child: ChildProcess, frame: NativeFrame, signal?: AbortSignal): Promise<string> {
+  const stdin = child.stdin;
+  if (!stdin?.writable) throw new Error("Claude Code stdin closed during history replay");
   const uuid = randomUUID();
-  if (!child.stdin.write(`${JSON.stringify({ ...frame, uuid })}\n`)) {
-    await new Promise<void>((resolve, reject) => {
-      child.stdin!.once("drain", resolve);
-      child.stdin!.once("error", reject);
-    });
-  }
+  // Wait for the write itself, so an EPIPE from a child that stopped reading
+  // fails this turn. The process lives across turns, so every listener added
+  // here must go when the wait ends, whichever way it ends.
+  await new Promise<void>((resolve, reject) => {
+    const settle = (error?: unknown) => {
+      stdin.off("close", onClose);
+      signal?.removeEventListener("abort", onAbort);
+      if (error === undefined || error === null) resolve();
+      else reject(error);
+    };
+    const onClose = () => settle(new Error("Claude Code stdin closed during history replay"));
+    const onAbort = () => settle(signal!.reason);
+    stdin.on("close", onClose);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    stdin.write(`${JSON.stringify({ ...frame, uuid })}\n`, settle);
+    if (signal?.aborted) onAbort();
+  });
   return uuid;
 }
 
@@ -1047,6 +1059,9 @@ class ClaudeProcess {
         windowsHide: true,
         stdio: ["pipe", "pipe", "pipe"],
       });
+      // writeFrame gets write errors through the write's callback; the
+      // stream also emits them, which would crash the host unheard.
+      child.stdin!.on("error", () => {});
       const queue = new AsyncQueue<NativeOutputEvent>();
       const reader = createInterface({ input: child.stdout!, crlfDelay: Infinity });
       const readTask = (async () => {
@@ -1157,7 +1172,7 @@ class ClaudeProcess {
     try {
       const frames = continuation ? input.frames.slice(-1) : input.frames;
       for (const frame of frames) {
-        const uuid = await writeFrame(this.child, frame);
+        const uuid = await writeFrame(this.child, frame, input.signal);
         if (frame.shouldQuery === false) {
           for (;;) {
             const event = await this.queue.next(input.signal, this.timeoutMs);
