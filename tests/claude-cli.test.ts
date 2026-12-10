@@ -1046,3 +1046,19 @@ test("fails a write the child rejects, stops waiting on close or abort, and leav
   await assert.rejects(aborted, /stopped/);
   assert.deepEqual(counts(aborting.stdin), [0, 0, 0]);
 });
+
+test("a user's text starting with a slash reaches Claude Code as text, not one of its commands", async () => {
+  const written: string[] = [];
+  const stdin = new Writable({
+    write(chunk, _encoding, callback) {
+      written.push(String(chunk));
+      callback();
+    },
+  });
+  const child = { stdin } as unknown as childProcess.ChildProcess;
+  const slashed: NativeFrame = { type: "user", message: { role: "user", content: [text("/compact")] } };
+  await writeFrame(child, slashed);
+  const sent = JSON.parse(written[0]!);
+  assert.equal(sent.message.content[0].text, " /compact");
+  assert.equal((slashed.message.content[0] as { text: string }).text, "/compact");
+});

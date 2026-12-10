@@ -611,6 +611,21 @@ function processEnvironment(
   return env;
 }
 
+/**
+ * The frame as Claude Code reads it: a user's text that starts with "/" gets a space first, or Claude Code runs it as
+ * one of its own commands (`/compact`, `/cost`), answers locally, never calls the API, and the turn comes back
+ * incomplete. The request keeps Pi's own text, since the relay restores user content from Pi's frames.
+ */
+function wireFrame(frame: NativeFrame): NativeFrame {
+  if (frame.type !== "user") return frame;
+  const content = frame.message.content.map((block) =>
+    isBlock(block) && block.type === "text" && typeof block.text === "string" && block.text.startsWith("/")
+      ? { ...block, text: ` ${block.text}` }
+      : block,
+  );
+  return { ...frame, message: { ...frame.message, content } };
+}
+
 /** Writes a frame stamped with a fresh uuid, which Claude Code echoes back on that frame's result. */
 export async function writeFrame(child: ChildProcess, frame: NativeFrame, signal?: AbortSignal): Promise<string> {
   const stdin = child.stdin;
@@ -630,7 +645,7 @@ export async function writeFrame(child: ChildProcess, frame: NativeFrame, signal
     const onAbort = () => settle(signal!.reason);
     stdin.on("close", onClose);
     signal?.addEventListener("abort", onAbort, { once: true });
-    stdin.write(`${JSON.stringify({ ...frame, uuid })}\n`, settle);
+    stdin.write(`${JSON.stringify({ ...wireFrame(frame), uuid })}\n`, settle);
     if (signal?.aborted) onAbort();
   });
   return uuid;
